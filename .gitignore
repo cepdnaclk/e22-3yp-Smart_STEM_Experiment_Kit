@@ -22,3 +22,15 @@ _site/
 .jekyll-metadata
 Gemfile
 Gemfile.lock
+# STM32CubeIDE build output
+code/stm32/Smart_STEM_Kit/Debug/
+code/stm32/Smart_STEM_Kit/Release/
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.map
+*.list
+*.launch
+.metadata/
