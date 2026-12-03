@@ -14,6 +14,7 @@ Press Ctrl+C to stop.
 """
 
 import asyncio
+import os
 import math
 import random
 import time
@@ -97,6 +98,11 @@ def report_error(message: str) -> None:
 
 async def run_kit(client: httpx.AsyncClient, kit: dict) -> None:
     kit_id = kit["kit_id"]
+    try:  # Say hello like the real kit does (needed in real mode).
+        await client.post(f"{BASE_URL}/api/kits/{kit_id}/hello",
+                          json={"group": kit["group"], "fw": "sim", "sensors": ["HX711", "HC-SR04", "MPU6050", "INA219"]})
+    except httpx.HTTPError:
+        pass
     start = time.monotonic()
     next_tick = start
     next_fault_at = start + random.uniform(*FIRST_FAULT_AFTER)
@@ -169,7 +175,8 @@ async def run_kit(client: httpx.AsyncClient, kit: dict) -> None:
 
 async def main() -> None:
     print(f"Simulating {len(KITS)} kits. Sending to {BASE_URL}. Press Ctrl+C to stop.")
-    async with httpx.AsyncClient(timeout=3) as client:
+    headers = {"X-Kit-Token": os.environ["STEM_KIT_TOKEN"]} if os.environ.get("STEM_KIT_TOKEN") else {}
+    async with httpx.AsyncClient(timeout=3, headers=headers) as client:
         await asyncio.gather(*(run_kit(client, kit) for kit in KITS))
 
 
