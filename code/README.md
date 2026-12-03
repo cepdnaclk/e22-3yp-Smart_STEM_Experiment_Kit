@@ -91,3 +91,30 @@ stem_kit/
   simulator/simulate.py  fake kits
   static/                web pages (Part 2)
 ```
+
+## Real kit mode (new)
+
+Copy `.env.example` and set the values with `set NAME=value` in Command Prompt before starting the backend.
+
+```
+set STEM_MODE=real
+set STEM_KIT_TOKEN=choose-a-long-secret
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+The simulator uses the same token: run `set STEM_KIT_TOKEN=...` in its window too.
+In `real` mode a kit must call `POST /api/kits/{id}/hello` first. Bad readings are saved in
+`bad_readings` (see `/api/bad-readings`) and never break the live data.
+
+## New in this version
+- Role screen (student or teacher) when you open http://localhost:8000
+- Sensor check (green or red per sensor), warnings on experiments that need a missing sensor,
+  Tare button, Start and Stop sent to the kit, and a Reconnect message if the kit goes offline
+- Teacher "Kit check" panel with force sensor calibration
+- Slow sensors (DHT22) no longer cause false "no data" alerts
+- UART protocol between STM32 and ESP32: see `PROTOCOL.md`. Test it with:
+
+```
+python tools\uart_protocol.py selftest
+python tools\uart_protocol.py monitor COM5
+```

@@ -377,3 +377,20 @@ body[data-view="student"] #student-view { display: flex; }
 .alert-item p { margin: 4px 0 8px; font-size: 14px; }
 .alert-item .btn { min-height: 36px; font-size: 14px; }
 .alert-student { color: var(--muted); font-size: 13px; }
+
+/* ---- real kit layer (kit.js) ---- */
+.role-screen { position: fixed; inset: 0; background: var(--navy); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+.role-card { background: var(--white); border-radius: 12px; padding: 28px; max-width: 380px; width: 100%; display: grid; gap: 12px; text-align: center; }
+.role-card input { font-size: 1.2rem; padding: 10px; text-align: center; }
+.role-btn { font-size: 1.2rem; padding: 14px; width: 100%; }
+.kit-bar, .kit-panel { margin: 8px 0; }
+.kit-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.kit-chip { padding: 6px 10px; border-radius: 999px; font-weight: 600; font-size: 0.95rem; border: 2px solid; }
+.kit-ok { background: #E3F5E8; color: #14602B; border-color: #14602B; }
+.kit-bad { background: #FDE8E8; color: #9B1C1C; border-color: #9B1C1C; }
+.kit-warn { display: block; color: #9B1C1C; font-size: 0.9rem; font-weight: 600; margin-top: 4px; }
+.kit-note { color: #555; }
+.kit-lost { background: #FDE8E8; color: #9B1C1C; border: 2px solid #9B1C1C; border-radius: 8px; padding: 10px 12px; margin: 8px 0; display: flex; gap: 12px; align-items: center; justify-content: space-between; font-weight: 600; }
+.kit-mode { margin-left: 10px; font-size: 0.8rem; background: var(--light); padding: 3px 8px; border-radius: 999px; }
+.kit-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid var(--light); }
+.kit-row input { width: 140px; padding: 6px; }

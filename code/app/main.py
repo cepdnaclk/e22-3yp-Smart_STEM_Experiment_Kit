@@ -11,12 +11,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import ai, db
+from app import ai, db, kit
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 STATIC_DIR.mkdir(exist_ok=True)
@@ -42,6 +42,36 @@ class RunIn(BaseModel):
     started_at: Optional[float] = None
     ended_at: Optional[float] = None
     notes: str = Field(default="", max_length=20000)
+
+
+class BatchReading(BaseModel):
+    sensor: str = Field(min_length=1, max_length=32)
+    value: float
+    unit: str = Field(default="", max_length=16)
+    t_ms: int  # milliseconds since the kit started
+
+
+class BatchIn(BaseModel):
+    kit_id: str = Field(min_length=1, max_length=32)
+    group: str = Field(default="", max_length=32)
+    experiment: str = Field(min_length=1, max_length=32)
+    readings: list[BatchReading] = Field(max_length=500)
+
+
+class HelloIn(BaseModel):
+    group: str = Field(default="", max_length=32)
+    fw: str = Field(default="", max_length=32)
+    sensors: list[str] = []
+
+
+class HeartbeatIn(BaseModel):
+    sensors: dict[str, str] = {}   # sensor id -> "ok" | "missing" | "error"
+    battery: Optional[float] = None
+
+
+class CommandIn(BaseModel):
+    cmd: str
+    args: dict = {}
 
 
 class SessionStartIn(BaseModel):
@@ -92,12 +122,27 @@ async def publish_alert(alert: dict) -> None:
 engine = ai.Engine(publish_alert)
 
 
+# ---------------------------------------------------------------- security
+# If STEM_KIT_TOKEN or STEM_TEACHER_KEY is empty, that check is off (demo only).
+
+
+def kit_auth(x_kit_token: Optional[str] = Header(default=None)) -> None:
+    if not kit.check_token(x_kit_token):
+        raise HTTPException(status_code=401, detail="Bad kit token")
+
+
+def teacher_auth(x_teacher_key: Optional[str] = Header(default=None)) -> None:
+    if not kit.check_teacher(x_teacher_key):
+        raise HTTPException(status_code=401, detail="Teacher key needed")
+
+
 # --------------------------------------------------------------------- app
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    kit.init()
     engine.start()
     yield
     await engine.stop()
@@ -117,12 +162,45 @@ async def home():
 # ---------------------------------------------------------------- readings
 
 
-@app.post("/api/readings")
-async def post_reading(reading: ReadingIn):
-    saved = db.insert_reading(reading.model_dump())
+async def accept(data: dict, ts: float) -> dict:
+    """Check one reading. Good ones are saved. Bad ones are stored as flagged."""
+    reason = kit.validate(data, ts)
+    if reason:
+        kit.save_bad(data, ts, reason)
+        return {"ok": False, "flag": reason}
+    data["ts"] = ts
+    saved = db.insert_reading(data)
     await hub.send_all({"type": "reading", "data": saved})
     engine.observe(saved)  # Never raises. The reading is already saved.
     return {"ok": True, "id": saved["id"]}
+
+
+@app.post("/api/readings", dependencies=[Depends(kit_auth)])
+async def post_reading(reading: ReadingIn):
+    if not kit.kit_allowed(reading.kit_id):
+        raise HTTPException(status_code=403, detail="Kit has not said hello yet")
+    data = reading.model_dump()
+    return await accept(data, data["ts"] or time.time())
+
+
+@app.post("/api/readings/batch", dependencies=[Depends(kit_auth)])
+async def post_batch(batch: BatchIn):
+    """Readings with t_ms (time since the kit started). The laptop clock sets the real time."""
+    if not kit.kit_allowed(batch.kit_id):
+        raise HTTPException(status_code=403, detail="Kit has not said hello yet")
+    if not batch.readings:
+        return {"saved": 0, "flagged": 0}
+    newest = max(r.t_ms for r in batch.readings)
+    arrival = time.time()
+    saved = flagged = 0
+    for r in sorted(batch.readings, key=lambda x: x.t_ms):
+        ts = arrival - (newest - r.t_ms) / 1000.0
+        data = {"kit_id": batch.kit_id, "group": batch.group, "experiment": batch.experiment,
+                "sensor": r.sensor, "value": r.value, "unit": r.unit}
+        result = await accept(data, ts)
+        saved += 1 if result["ok"] else 0
+        flagged += 0 if result["ok"] else 1
+    return {"saved": saved, "flagged": flagged}
 
 
 @app.get("/api/readings")
@@ -138,10 +216,62 @@ async def get_kits():
     return db.get_kits()
 
 
-@app.post("/api/kits")
+@app.post("/api/kits", dependencies=[Depends(teacher_auth)])
 async def add_kit(kit: KitIn):
     # Needed for "Add group" in the teacher view.
     return db.add_kit(kit.kit_id, kit.group)
+
+
+@app.get("/api/config")
+async def get_config():
+    return {"mode": kit.MODE, "kit_token_required": bool(kit.KIT_TOKEN),
+            "teacher_key_required": bool(kit.TEACHER_KEY), "max_hz": kit.MAX_HZ}
+
+
+@app.post("/api/kits/{kit_id}/hello", dependencies=[Depends(kit_auth)])
+async def kit_hello(kit_id: str, body: HelloIn):
+    kit.hello(kit_id, body.group, body.fw, body.sensors)
+    return {"ok": True}
+
+
+@app.post("/api/kits/{kit_id}/heartbeat", dependencies=[Depends(kit_auth)])
+async def kit_heartbeat(kit_id: str, body: HeartbeatIn):
+    kit.heartbeat(kit_id, body.sensors, body.battery)
+    return {"ok": True, "commands": len(kit.command_queue.get(kit_id, []))}
+
+
+@app.get("/api/kits/{kit_id}/commands", dependencies=[Depends(kit_auth)])
+async def kit_commands(kit_id: str):
+    """The kit asks for waiting commands about once a second."""
+    return kit.take_commands(kit_id)
+
+
+@app.post("/api/kits/{kit_id}/commands")
+async def send_command(kit_id: str, body: CommandIn):
+    if body.cmd not in kit.COMMANDS:
+        raise HTTPException(status_code=400, detail="Unknown command")
+    kit.queue_command(kit_id, body.cmd, body.args)
+    return {"ok": True}
+
+
+@app.get("/api/kit-status")
+async def all_kit_status():
+    """Sensor check for every kit that has said hello (teacher panel)."""
+    return {k: {"fw": i.get("fw", ""), "battery": i.get("battery"), "sensors": kit.sensor_messages(k)}
+            for k, i in kit.kit_info.items()}
+
+
+@app.get("/api/kits/{kit_id}/sensors")
+async def kit_sensors(kit_id: str):
+    """Sensor check: green or red per sensor, in plain words."""
+    return kit.sensor_messages(kit_id)
+
+
+@app.get("/api/bad-readings")
+async def bad_readings(limit: int = Query(100, ge=1, le=1000)):
+    with db.connect() as conn:
+        rows = conn.execute("SELECT * FROM bad_readings ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
 
 
 # -------------------------------------------------------------------- runs
@@ -165,7 +295,7 @@ async def get_alerts(resolved: Optional[bool] = None):
     return db.get_alerts(resolved)
 
 
-@app.post("/api/alerts/{alert_id}/resolve")
+@app.post("/api/alerts/{alert_id}/resolve", dependencies=[Depends(teacher_auth)])
 async def resolve_alert(alert_id: int):
     alert = db.resolve_alert(alert_id)
     if alert is None:
@@ -176,12 +306,12 @@ async def resolve_alert(alert_id: int):
 # --------------------------------------------------------------- sessions
 
 
-@app.post("/api/sessions/start")
+@app.post("/api/sessions/start", dependencies=[Depends(teacher_auth)])
 async def start_session(body: SessionStartIn):
     return db.start_session(body.name)
 
 
-@app.post("/api/sessions/end")
+@app.post("/api/sessions/end", dependencies=[Depends(teacher_auth)])
 async def end_session():
     session = db.end_session()
     if session is None:

@@ -65,7 +65,19 @@ SPIKE_RETURN = 0.6           # the reading after the jump must be back within th
 DEFAULT_FLAT_COUNT = 30      # identical readings in a row
 
 # Dropout rule
-DROPOUT_AFTER = 5.0          # seconds without a reading
+DROPOUT_AFTER = 5.0          # seconds without a reading (fast sensors)
+
+# Slow sensors need more time. The DHT22 gives one reading every 2 seconds at best.
+DROPOUT_AFTER_BY_SENSOR = {"DHT22": 12.0}
+MIN_READINGS_BY_SENSOR = {"DHT22": 8, "BH1750": 15}
+
+
+def dropout_after(sensor: str) -> float:
+    return DROPOUT_AFTER_BY_SENSOR.get(sensor, DROPOUT_AFTER)
+
+
+def min_readings(sensor: str) -> int:
+    return MIN_READINGS_BY_SENSOR.get(sensor, MIN_READINGS)
 FORGET_AFTER = 120.0         # after this long without data the kit is treated as switched off
 
 # Isolation Forest
@@ -112,8 +124,8 @@ MIN_JUMP = {
 
 # Slow sensors may repeat a value for a long time on purpose, so they need more readings.
 FLAT_COUNT = {
-    ("DHT22", "C"): 100,
-    ("DHT22", "%"): 100,
+    ("DHT22", "C"): 30,     # 30 readings is about 60 seconds
+    ("DHT22", "%"): 30,
     ("BH1750", "lux"): 50,
 }
 
@@ -463,7 +475,7 @@ class Engine:
             self._flag(key, s, "flat", value=value, n=flat_count)
 
         # Rule: spike (a short jump that has just ended)
-        if len(values) >= MIN_READINGS and not self._cooling(s, now):
+        if len(values) >= min_readings(sensor) and not self._cooling(s, now):
             found = find_spike(values, MIN_JUMP.get((sensor, unit), 1.0))
             if found is not None:
                 self._flag(key, s, "spike", base=found[0], value=found[1])
@@ -521,10 +533,10 @@ class Engine:
             current = self.kit_experiment.get(kit_id, ("", ""))[0]
             # Only the sensors of the experiment the kit is running now.
             live = [(k, s) for k, s in items
-                    if s.experiment == current and s.count >= MIN_READINGS
+                    if s.experiment == current and s.count >= min_readings(k[1])
                     and now - s.last_seen < FORGET_AFTER]
             silent = [(k, s) for k, s in live
-                      if now - s.last_seen > DROPOUT_AFTER and "dropout" not in s.active]
+                      if now - s.last_seen > dropout_after(k[1]) and "dropout" not in s.active]
             if not silent:
                 continue
             for _, s in silent:
