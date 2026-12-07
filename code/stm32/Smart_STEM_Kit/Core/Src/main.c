@@ -43,6 +43,8 @@
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
 
+TIM_HandleTypeDef htim2;
+
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
@@ -56,13 +58,89 @@ static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void delay_us(uint16_t us) {
+    __HAL_TIM_SET_COUNTER(&htim2, 0);
+    while (__HAL_TIM_GET_COUNTER(&htim2) < us);
+}
 
+void DHT22_SetPinOutput(void) {
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_1;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+void DHT22_SetPinInput(void) {
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_1;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+uint8_t DHT22_Read(float *temp, float *hum) {
+    uint8_t data[5] = {0};
+    uint32_t timeout;
+
+    // 1. Send Start Signal (>1ms LOW, then 30us HIGH)
+    DHT22_SetPinOutput();
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
+    HAL_Delay(2);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_SET);
+    delay_us(30);
+    DHT22_SetPinInput();
+
+    // 2. Wait for DHT22 Response (80us LOW -> 80us HIGH)
+    timeout = 0;
+    while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
+        if (++timeout > 100) return 0; // No response
+        delay_us(1);
+    }
+    timeout = 0;
+    while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_RESET) {
+        if (++timeout > 100) return 0;
+        delay_us(1);
+    }
+    timeout = 0;
+    while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
+        if (++timeout > 100) return 0;
+        delay_us(1);
+    }
+
+    // 3. Read 40 bits (5 bytes)
+    for (int i = 0; i < 40; i++) {
+        timeout = 0;
+        while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_RESET) {
+            if (++timeout > 100) return 0;
+            delay_us(1);
+        }
+        delay_us(40); // Sample at 40us: HIGH = '1' (~70us), LOW = '0' (~26us)
+        if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
+            data[i / 8] |= (1 << (7 - (i % 8)));
+            timeout = 0;
+            while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
+                if (++timeout > 100) return 0;
+                delay_us(1);
+            }
+        }
+    }
+
+    // 4. Verify Checksum
+    if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != data[4]) return 0;
+
+    *hum = ((data[0] << 8) | data[1]) * 0.1f;
+    int16_t raw_temp = ((data[2] & 0x7F) << 8) | data[3];
+    *temp = (data[2] & 0x80) ? (-raw_temp * 0.1f) : (raw_temp * 0.1f);
+    return 1;
+}
 /* USER CODE END 0 */
 
 /**
@@ -97,18 +175,20 @@ int main(void)
   MX_I2C1_Init();
   MX_USART2_UART_Init();
   MX_USART1_UART_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  HAL_TIM_Base_Start(&htim2);
+
   char msg[64];
   HAL_Delay(500);
-  HAL_UART_Transmit(&huart2, (uint8_t*)"STM32 ready\r\n", 13, 100);
+  HAL_UART_Transmit(&huart1, (uint8_t*)"STM32 DHT22 Test Ready\r\n", 24, 100);
 
   for (uint8_t addr = 1; addr < 127; addr++) {
       if (HAL_I2C_IsDeviceReady(&hi2c1, addr << 1, 2, 10) == HAL_OK) {
           int n = snprintf(msg, sizeof(msg), "I2C found: 0x%02X\r\n", addr);
-          HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+          HAL_UART_Transmit(&huart1, (uint8_t*)msg, n, 100);
       }
   }
-  HAL_UART_Transmit(&huart2, (uint8_t*)"Scan done\r\n", 11, 100);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -118,20 +198,17 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    char tx_msg[] = "Ping from STM32F4!\r\n";
-    uint8_t rx_buf[64] = {0};
+    float temperature = 0.0f, humidity = 0.0f;
+    char tx_msg[64];
 
-    // Send message to ESP32-S3 over USART1 (PA9)
-    HAL_UART_Transmit(&huart1, (uint8_t*)tx_msg, strlen(tx_msg), 100);
-
-    // Wait up to 500ms for ESP32-S3's reply on USART1 (PA10)
-    if (HAL_UART_Receive(&huart1, rx_buf, sizeof(rx_buf) - 1, 500) == HAL_OK) {
-        // Forward ESP32-S3's reply to USART2 debug monitor
-        HAL_UART_Transmit(&huart2, (uint8_t*)"ESP32 says: ", 12, 100);
-        HAL_UART_Transmit(&huart2, rx_buf, strlen((char*)rx_buf), 100);
+    if (DHT22_Read(&temperature, &humidity)) {
+        int len = snprintf(tx_msg, sizeof(tx_msg), "DHT22 OK -> Temp: %.1f C, Hum: %.1f %%\r\n", temperature, humidity);
+        HAL_UART_Transmit(&huart1, (uint8_t*)tx_msg, len, 100);
+    } else {
+        HAL_UART_Transmit(&huart1, (uint8_t*)"DHT22 Error (Check pull-up/wiring)\r\n", 36, 100);
     }
 
-    HAL_Delay(500);
+    HAL_Delay(2500);
   }
   /* USER CODE END 3 */
 }
@@ -216,6 +293,51 @@ static void MX_I2C1_Init(void)
 }
 
 /**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 83;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 4294967295;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+
+}
+
+/**
   * @brief USART1 Initialization Function
   * @param None
   * @retval None
@@ -288,6 +410,7 @@ static void MX_USART2_UART_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -296,6 +419,16 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PA1 */
+  GPIO_InitStruct.Pin = GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
