@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body
+  * @brief          : Main program body (DHT22 + HX711 + BH1750 + HC-SR04 + MPU6050)
   ******************************************************************************
   * @attention
   *
@@ -32,7 +32,18 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define HX711_DT_PORT     GPIOA
+#define HX711_DT_PIN      GPIO_PIN_4
+#define HX711_SCK_PORT    GPIOA
+#define HX711_SCK_PIN     GPIO_PIN_5
 
+#define BH1750_ADDR       (0x23 << 1) // 0x46 when ADDR pin is tied to GND
+#define MPU6050_ADDR      (0x68 << 1) // 0xD0 when AD0 pin is tied to GND
+
+#define HCSR04_TRIG_PORT  GPIOB
+#define HCSR04_TRIG_PIN   GPIO_PIN_0
+#define HCSR04_ECHO_PORT  GPIOB
+#define HCSR04_ECHO_PIN   GPIO_PIN_1
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -49,7 +60,8 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
+int32_t hx711_offset = 0;
+float counts_per_newton = 42800.0f; // Update with (Delta / Known_Force_N) after calibration
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -70,6 +82,7 @@ void delay_us(uint16_t us) {
     while (__HAL_TIM_GET_COUNTER(&htim2) < us);
 }
 
+/* --- DHT22 Temperature & Humidity Driver (PA1) --- */
 void DHT22_SetPinOutput(void) {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
     GPIO_InitStruct.Pin = GPIO_PIN_1;
@@ -90,7 +103,6 @@ uint8_t DHT22_Read(float *temp, float *hum) {
     uint8_t data[5] = {0};
     uint32_t timeout;
 
-    // 1. Send Start Signal (>1ms LOW, then 30us HIGH)
     DHT22_SetPinOutput();
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
     HAL_Delay(2);
@@ -98,10 +110,9 @@ uint8_t DHT22_Read(float *temp, float *hum) {
     delay_us(30);
     DHT22_SetPinInput();
 
-    // 2. Wait for DHT22 Response (80us LOW -> 80us HIGH)
     timeout = 0;
     while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
-        if (++timeout > 100) return 0; // No response
+        if (++timeout > 100) return 0;
         delay_us(1);
     }
     timeout = 0;
@@ -115,14 +126,13 @@ uint8_t DHT22_Read(float *temp, float *hum) {
         delay_us(1);
     }
 
-    // 3. Read 40 bits (5 bytes)
     for (int i = 0; i < 40; i++) {
         timeout = 0;
         while (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_RESET) {
             if (++timeout > 100) return 0;
             delay_us(1);
         }
-        delay_us(40); // Sample at 40us: HIGH = '1' (~70us), LOW = '0' (~26us)
+        delay_us(40);
         if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_1) == GPIO_PIN_SET) {
             data[i / 8] |= (1 << (7 - (i % 8)));
             timeout = 0;
@@ -133,12 +143,158 @@ uint8_t DHT22_Read(float *temp, float *hum) {
         }
     }
 
-    // 4. Verify Checksum
     if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != data[4]) return 0;
 
     *hum = ((data[0] << 8) | data[1]) * 0.1f;
     int16_t raw_temp = ((data[2] & 0x7F) << 8) | data[3];
     *temp = (data[2] & 0x80) ? (-raw_temp * 0.1f) : (raw_temp * 0.1f);
+    return 1;
+}
+
+/* --- HX711 Load Cell Driver (PA4=DT, PA5=SCK) --- */
+uint8_t HX711_IsReady(void) {
+    return (HAL_GPIO_ReadPin(HX711_DT_PORT, HX711_DT_PIN) == GPIO_PIN_RESET);
+}
+
+int32_t HX711_ReadRaw(void) {
+    uint32_t timeout = 500000;
+    while (!HX711_IsReady()) {
+        if (--timeout == 0) return 0x7FFFFFFF;
+    }
+
+    uint32_t count = 0;
+    __disable_irq();
+    for (uint8_t i = 0; i < 24; i++) {
+        HAL_GPIO_WritePin(HX711_SCK_PORT, HX711_SCK_PIN, GPIO_PIN_SET);
+        delay_us(1);
+        count = count << 1;
+        HAL_GPIO_WritePin(HX711_SCK_PORT, HX711_SCK_PIN, GPIO_PIN_RESET);
+        delay_us(1);
+        if (HAL_GPIO_ReadPin(HX711_DT_PORT, HX711_DT_PIN) == GPIO_PIN_SET) {
+            count++;
+        }
+    }
+    // 25th pulse selects Channel A, Gain = 128
+    HAL_GPIO_WritePin(HX711_SCK_PORT, HX711_SCK_PIN, GPIO_PIN_SET);
+    delay_us(1);
+    HAL_GPIO_WritePin(HX711_SCK_PORT, HX711_SCK_PIN, GPIO_PIN_RESET);
+    delay_us(1);
+    __enable_irq();
+
+    if (count & 0x800000) {
+        count |= 0xFF000000;
+    }
+    return (int32_t)count;
+}
+
+void HX711_Tare(uint8_t samples) {
+    HX711_ReadRaw(); // Discard unstable first reading after power-up
+    int64_t sum = 0;
+    uint8_t valid = 0;
+    for (uint8_t i = 0; i < samples; i++) {
+        int32_t val = HX711_ReadRaw();
+        if (val != 0x7FFFFFFF) {
+            sum += val;
+            valid++;
+        }
+        HAL_Delay(100);
+    }
+    if (valid > 0) {
+        hx711_offset = (int32_t)(sum / valid);
+    }
+}
+
+int32_t HX711_GetDelta(uint8_t samples) {
+    int64_t sum = 0;
+    uint8_t valid = 0;
+    for (uint8_t i = 0; i < samples; i++) {
+        int32_t val = HX711_ReadRaw();
+        if (val != 0x7FFFFFFF) {
+            sum += val;
+            valid++;
+        }
+    }
+    if (valid == 0) return 0;
+    return (int32_t)(sum / valid) - hx711_offset;
+}
+
+/* --- BH1750 Light Sensor Driver (I2C1: PB6=SCL, PB7=SDA) --- */
+uint8_t BH1750_Init(void) {
+    uint8_t power_on = 0x01;
+    uint8_t cont_high_res = 0x10;
+    if (HAL_I2C_Master_Transmit(&hi2c1, BH1750_ADDR, &power_on, 1, 100) != HAL_OK) return 0;
+    HAL_Delay(10);
+    if (HAL_I2C_Master_Transmit(&hi2c1, BH1750_ADDR, &cont_high_res, 1, 100) != HAL_OK) return 0;
+    HAL_Delay(180);
+    return 1;
+}
+
+float BH1750_ReadLux(void) {
+    uint8_t buf[2] = {0};
+    if (HAL_I2C_Master_Receive(&hi2c1, BH1750_ADDR, buf, 2, 100) != HAL_OK) {
+        return -1.0f;
+    }
+    uint16_t raw = ((uint16_t)buf[0] << 8) | buf[1];
+    return (float)raw / 1.2f;
+}
+
+/* --- HC-SR04 Ultrasonic Distance Driver (PB0=Trig, PB1=Echo) --- */
+float HCSR04_ReadDistanceCm(void) {
+    // 1. Send 10 us HIGH trigger pulse
+    HAL_GPIO_WritePin(HCSR04_TRIG_PORT, HCSR04_TRIG_PIN, GPIO_PIN_RESET);
+    delay_us(2);
+    HAL_GPIO_WritePin(HCSR04_TRIG_PORT, HCSR04_TRIG_PIN, GPIO_PIN_SET);
+    delay_us(10);
+    HAL_GPIO_WritePin(HCSR04_TRIG_PORT, HCSR04_TRIG_PIN, GPIO_PIN_RESET);
+
+    // 2. Wait for Echo pin to go HIGH (timeout ~30 ms)
+    uint32_t wait_start = __HAL_TIM_GET_COUNTER(&htim2);
+    while (HAL_GPIO_ReadPin(HCSR04_ECHO_PORT, HCSR04_ECHO_PIN) == GPIO_PIN_RESET) {
+        if ((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - wait_start) > 30000) {
+            return -1.0f;
+        }
+    }
+
+    // 3. Measure Echo HIGH duration in microseconds
+    uint32_t echo_start = __HAL_TIM_GET_COUNTER(&htim2);
+    while (HAL_GPIO_ReadPin(HCSR04_ECHO_PORT, HCSR04_ECHO_PIN) == GPIO_PIN_SET) {
+        if ((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - echo_start) > 30000) {
+            return -1.0f;
+        }
+    }
+    uint32_t pulse_us = (uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - echo_start);
+
+    // Speed of sound = 0.0343 cm/us (divide by 2 for round-trip)
+    return ((float)pulse_us * 0.0343f) / 2.0f;
+}
+
+/* --- MPU-6050 6-Axis IMU Driver (Shared I2C1: PB6=SCL, PB7=SDA) --- */
+uint8_t MPU6050_Init(void) {
+    uint8_t who_am_i = 0;
+    if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x75, 1, &who_am_i, 1, 100) != HAL_OK) {
+        return 0;
+    }
+    if (who_am_i != 0x68) return 0;
+
+    uint8_t wake = 0x00; // Clear sleep bit in PWR_MGMT_1 (0x6B)
+    if (HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, 0x6B, 1, &wake, 1, 100) != HAL_OK) {
+        return 0;
+    }
+    return 1;
+}
+
+uint8_t MPU6050_ReadAccel(float *ax, float *ay, float *az) {
+    uint8_t buf[6] = {0};
+    if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x3B, 1, buf, 6, 100) != HAL_OK) {
+        return 0;
+    }
+    int16_t raw_ax = (int16_t)((buf[0] << 8) | buf[1]);
+    int16_t raw_ay = (int16_t)((buf[2] << 8) | buf[3]);
+    int16_t raw_az = (int16_t)((buf[4] << 8) | buf[5]);
+
+    *ax = (float)raw_ax / 16384.0f;
+    *ay = (float)raw_ay / 16384.0f;
+    *az = (float)raw_az / 16384.0f;
     return 1;
 }
 /* USER CODE END 0 */
@@ -149,14 +305,11 @@ uint8_t DHT22_Read(float *temp, float *hum) {
   */
 int main(void)
 {
-
   /* USER CODE BEGIN 1 */
 
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
-
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
 
   /* USER CODE BEGIN Init */
@@ -178,17 +331,17 @@ int main(void)
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
   HAL_TIM_Base_Start(&htim2);
-
-  char msg[64];
   HAL_Delay(500);
-  HAL_UART_Transmit(&huart1, (uint8_t*)"STM32 DHT22 Test Ready\r\n", 24, 100);
 
-  for (uint8_t addr = 1; addr < 127; addr++) {
-      if (HAL_I2C_IsDeviceReady(&hi2c1, addr << 1, 2, 10) == HAL_OK) {
-          int n = snprintf(msg, sizeof(msg), "I2C found: 0x%02X\r\n", addr);
-          HAL_UART_Transmit(&huart1, (uint8_t*)msg, n, 100);
-      }
-  }
+  HX711_Tare(10);
+  uint8_t bh_ok = BH1750_Init();
+  uint8_t mpu_ok = MPU6050_Init();
+
+  char start_msg[128];
+  int sn = snprintf(start_msg, sizeof(start_msg),
+                    "STM32 Ready | HX711 Offset: %ld | BH1750: %s | MPU6050: %s\r\n",
+                    hx711_offset, bh_ok ? "OK" : "ERR", mpu_ok ? "OK" : "ERR");
+  HAL_UART_Transmit(&huart1, (uint8_t*)start_msg, sn, 100);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -199,16 +352,29 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     float temperature = 0.0f, humidity = 0.0f;
-    char tx_msg[64];
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    char tx_msg[200];
 
-    if (DHT22_Read(&temperature, &humidity)) {
-        int len = snprintf(tx_msg, sizeof(tx_msg), "DHT22 OK -> Temp: %.1f C, Hum: %.1f %%\r\n", temperature, humidity);
+    uint8_t dht_ok = DHT22_Read(&temperature, &humidity);
+    int32_t delta = HX711_GetDelta(5);
+    float force_n = (float)delta / counts_per_newton;
+    float lux = BH1750_ReadLux();
+    float dist_cm = HCSR04_ReadDistanceCm();
+    uint8_t acc_ok = MPU6050_ReadAccel(&ax, &ay, &az);
+
+    if (dht_ok) {
+        int len = snprintf(tx_msg, sizeof(tx_msg),
+                           "Temp: %.1f C | Hum: %.1f %% | Force: %.2f N | Light: %.1f lx | Dist: %.1f cm | Acc: %.2f,%.2f,%.2f g%s\r\n",
+                           temperature, humidity, force_n, lux, dist_cm, ax, ay, az, acc_ok ? "" : " (ERR)");
         HAL_UART_Transmit(&huart1, (uint8_t*)tx_msg, len, 100);
     } else {
-        HAL_UART_Transmit(&huart1, (uint8_t*)"DHT22 Error (Check pull-up/wiring)\r\n", 36, 100);
+        int len = snprintf(tx_msg, sizeof(tx_msg),
+                           "DHT22: ERR | Force: %.2f N | Light: %.1f lx | Dist: %.1f cm | Acc: %.2f,%.2f,%.2f g%s\r\n",
+                           force_n, lux, dist_cm, ax, ay, az, acc_ok ? "" : " (ERR)");
+        HAL_UART_Transmit(&huart1, (uint8_t*)tx_msg, len, 100);
     }
 
-    HAL_Delay(2500);
+    HAL_Delay(2000);
   }
   /* USER CODE END 3 */
 }
@@ -222,14 +388,9 @@ void SystemClock_Config(void)
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-  /** Configure the main internal regulator output voltage
-  */
   __HAL_RCC_PWR_CLK_ENABLE();
   __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
@@ -243,8 +404,6 @@ void SystemClock_Config(void)
     Error_Handler();
   }
 
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
@@ -265,14 +424,6 @@ void SystemClock_Config(void)
   */
 static void MX_I2C1_Init(void)
 {
-
-  /* USER CODE BEGIN I2C1_Init 0 */
-
-  /* USER CODE END I2C1_Init 0 */
-
-  /* USER CODE BEGIN I2C1_Init 1 */
-
-  /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
   hi2c1.Init.ClockSpeed = 100000;
   hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
@@ -286,10 +437,6 @@ static void MX_I2C1_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN I2C1_Init 2 */
-
-  /* USER CODE END I2C1_Init 2 */
-
 }
 
 /**
@@ -299,17 +446,9 @@ static void MX_I2C1_Init(void)
   */
 static void MX_TIM2_Init(void)
 {
-
-  /* USER CODE BEGIN TIM2_Init 0 */
-
-  /* USER CODE END TIM2_Init 0 */
-
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
-
-  /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 83;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -331,10 +470,6 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM2_Init 2 */
-
-  /* USER CODE END TIM2_Init 2 */
-
 }
 
 /**
@@ -344,14 +479,6 @@ static void MX_TIM2_Init(void)
   */
 static void MX_USART1_UART_Init(void)
 {
-
-  /* USER CODE BEGIN USART1_Init 0 */
-
-  /* USER CODE END USART1_Init 0 */
-
-  /* USER CODE BEGIN USART1_Init 1 */
-
-  /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
   huart1.Init.BaudRate = 115200;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
@@ -364,10 +491,6 @@ static void MX_USART1_UART_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN USART1_Init 2 */
-
-  /* USER CODE END USART1_Init 2 */
-
 }
 
 /**
@@ -377,14 +500,6 @@ static void MX_USART1_UART_Init(void)
   */
 static void MX_USART2_UART_Init(void)
 {
-
-  /* USER CODE BEGIN USART2_Init 0 */
-
-  /* USER CODE END USART2_Init 0 */
-
-  /* USER CODE BEGIN USART2_Init 1 */
-
-  /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
   huart2.Init.BaudRate = 115200;
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
@@ -397,10 +512,6 @@ static void MX_USART2_UART_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN USART2_Init 2 */
-
-  /* USER CODE END USART2_Init 2 */
-
 }
 
 /**
@@ -411,33 +522,41 @@ static void MX_USART2_UART_Init(void)
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
-  /* USER CODE BEGIN MX_GPIO_Init_1 */
 
-  /* USER CODE END MX_GPIO_Init_1 */
-
-  /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
+  /* Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1|GPIO_PIN_5, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : PA1 */
-  GPIO_InitStruct.Pin = GPIO_PIN_1;
+  /* PA1 = DHT22 Data, PA5 = HX711 SCK */
+  GPIO_InitStruct.Pin = GPIO_PIN_1|GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /* USER CODE BEGIN MX_GPIO_Init_2 */
+  /* PA4 = HX711 DT */
+  GPIO_InitStruct.Pin = GPIO_PIN_4;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /* USER CODE END MX_GPIO_Init_2 */
+  /* PB0 = HC-SR04 Trig */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /* PB1 = HC-SR04 Echo */
+  GPIO_InitStruct.Pin = GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 }
-
-/* USER CODE BEGIN 4 */
-
-/* USER CODE END 4 */
 
 /**
   * @brief  This function is executed in case of error occurrence.
@@ -445,27 +564,14 @@ static void MX_GPIO_Init(void)
   */
 void Error_Handler(void)
 {
-  /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
   while (1)
   {
   }
-  /* USER CODE END Error_Handler_Debug */
 }
+
 #ifdef USE_FULL_ASSERT
-/**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
 void assert_failed(uint8_t *file, uint32_t line)
 {
-  /* USER CODE BEGIN 6 */
-  /* User can add his own implementation to report the file name and line number,
-     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
-  /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
